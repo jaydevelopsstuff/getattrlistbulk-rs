@@ -148,6 +148,35 @@ fn test_many_files() {
 }
 
 #[test]
+fn test_multi_batch_refill_exact_count() {
+    // Regression test for the iterator running away on directories that don't
+    // fit in a single getattrlistbulk batch. A tiny buffer forces many refills,
+    // which previously read stale bytes from earlier batches and yielded
+    // duplicate/garbage entries (or looped forever).
+    let dir = tempdir().expect("create temp dir");
+    for i in 0..2000 {
+        fs::write(dir.path().join(format!("f{i:05}.txt")), b"").expect("write file");
+    }
+
+    let attrs = RequestedAttributes { name: true, size: true, object_type: true, ..Default::default() };
+    let entries: Vec<_> = DirReader::new(dir.path())
+        .attributes(attrs)
+        .buffer_size(4096) // tiny buffer => many refills
+        .read()
+        .expect("read via builder")
+        .map(|e| e.expect("entry should parse"))
+        .collect();
+
+    assert_eq!(entries.len(), 2000, "must yield exactly the files created");
+
+    // No duplicates and all names accounted for.
+    let mut names: Vec<_> = entries.iter().map(|e| e.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 2000, "entries must be unique");
+}
+
+#[test]
 fn test_subdirectories() {
     let dir = tempdir().expect("create temp dir");
     fs::create_dir(dir.path().join("subdir")).expect("create subdir");

@@ -105,30 +105,35 @@ impl DirEntries {
             return Ok(false);
         }
 
-        // result contains the number of entries, but we need bytes
-        // The buffer format tells us how many bytes via entry lengths
-        // For now, we'll track bytes as we parse
-        self.bytes_valid = self.find_valid_bytes();
+        // `result` is the number of entries the kernel wrote into the buffer.
+        // getattrlistbulk does not write a terminator, so we must walk exactly
+        // that many records to find the valid region. Relying on a zero-length
+        // sentinel reads stale bytes left over from a previous, larger batch.
+        self.bytes_valid = self.find_valid_bytes(result as usize);
         self.parser_offset = 0;
 
         Ok(true)
     }
 
     /// Find how many bytes in the buffer contain valid entries.
-    fn find_valid_bytes(&self) -> usize {
+    ///
+    /// Walks exactly `n_entries` records (as reported by getattrlistbulk),
+    /// summing their length prefixes. This bounds the valid region to the
+    /// entries the kernel actually wrote, so stale tail bytes from a prior
+    /// refill can never be misread as additional records.
+    fn find_valid_bytes(&self, n_entries: usize) -> usize {
         let mut offset = 0;
-        while offset + 4 <= self.buffer.len() {
+        for _ in 0..n_entries {
+            if offset + 4 > self.buffer.len() {
+                break;
+            }
             let entry_length = u32::from_ne_bytes(
                 self.buffer[offset..offset + 4]
                     .try_into()
                     .unwrap_or([0; 4]),
             ) as usize;
 
-            if entry_length == 0 {
-                break;
-            }
-
-            if offset + entry_length > self.buffer.len() {
+            if entry_length == 0 || offset + entry_length > self.buffer.len() {
                 break;
             }
 
