@@ -80,79 +80,170 @@ impl<'a> BufferParser<'a> {
         self.offset = 0;
     }
 
+    // The final attribute's `offset += N` is never read; that is expected.
+    #[allow(unused_assignments)]
     fn parse_entry(&self, entry_start: usize, _entry_length: usize) -> Result<DirEntry, ParseError> {
         let mut offset = entry_start + 4; // Skip length field
 
-        // Read returned attributes bitmap
+        // Read returned attributes bitmap. This tells us exactly which
+        // attributes are present in the buffer for this entry, so we can consume
+        // the right number of bytes for each in the kernel's packing order.
         let returned = self.read_attribute_set(offset)?;
         offset += std::mem::size_of::<ffi::attribute_set>();
 
-        // Parse attributes in order based on what was returned
-        let mut name = String::new();
-        let mut object_type = None;
-        let mut size = None;
-        let mut alloc_size = None;
-        let mut modified_time = None;
-        let mut permissions = None;
-        let mut inode = None;
-        let mut entry_count = None;
+        let cmn = returned.commonattr;
+        let dir = returned.dirattr;
+        let file = returned.fileattr;
 
-        // Common attributes (in order defined by macOS)
-        if returned.commonattr & ffi::CommonAttr::NAME.bits() != 0 {
-            let (parsed_name, new_offset) = self.parse_attrreference_string(entry_start, offset)?;
-            name = parsed_name;
-            offset = new_offset;
+        let mut entry = DirEntry::default();
+
+        // ------------------------------------------------------------------
+        // Common attributes, in ascending bit order (== buffer packing order).
+        // Each block advances `offset` by exactly the packed size only when the
+        // attribute's bit is set; otherwise nothing was written for it.
+        // ------------------------------------------------------------------
+        macro_rules! cmn_u32 {
+            ($bit:ident, $field:ident) => {
+                if cmn & ffi::CommonAttr::$bit.bits() != 0 {
+                    entry.$field = Some(self.read_u32(offset)?);
+                    offset += 4;
+                }
+            };
+        }
+        macro_rules! cmn_u64 {
+            ($bit:ident, $field:ident) => {
+                if cmn & ffi::CommonAttr::$bit.bits() != 0 {
+                    entry.$field = Some(self.read_u64(offset)?);
+                    offset += 8;
+                }
+            };
+        }
+        macro_rules! cmn_time {
+            ($bit:ident, $field:ident) => {
+                if cmn & ffi::CommonAttr::$bit.bits() != 0 {
+                    let (time, next) = self.parse_timespec(offset)?;
+                    entry.$field = Some(time);
+                    offset = next;
+                }
+            };
         }
 
-        if returned.commonattr & ffi::CommonAttr::OBJTYPE.bits() != 0 {
-            let vtype = self.read_u32(offset)?;
-            object_type = Some(ObjectType::from(vtype));
+        if cmn & ffi::CommonAttr::NAME.bits() != 0 {
+            let (parsed_name, next) = self.parse_attrreference_string(entry_start, offset)?;
+            entry.name = parsed_name;
+            offset = next;
+        }
+        cmn_u32!(DEVID, device_id);
+        if cmn & ffi::CommonAttr::FSID.bits() != 0 {
+            entry.fs_id = Some([self.read_i32(offset)?, self.read_i32(offset + 4)?]);
+            offset += 8;
+        }
+        if cmn & ffi::CommonAttr::OBJTYPE.bits() != 0 {
+            entry.object_type = Some(ObjectType::from(self.read_u32(offset)?));
             offset += 4;
         }
-
-        if returned.commonattr & ffi::CommonAttr::MODTIME.bits() != 0 {
-            let (time, new_offset) = self.parse_timespec(offset)?;
-            modified_time = Some(time);
-            offset = new_offset;
+        cmn_u32!(OBJTAG, object_tag);
+        cmn_u64!(OBJID, object_id);
+        cmn_u64!(OBJPERMANENTID, object_permanent_id);
+        cmn_u64!(PAROBJID, parent_object_id);
+        cmn_u32!(SCRIPT, script);
+        cmn_time!(CRTIME, creation_time);
+        cmn_time!(MODTIME, modified_time);
+        cmn_time!(CHGTIME, change_time);
+        cmn_time!(ACCTIME, access_time);
+        cmn_time!(BKUPTIME, backup_time);
+        if cmn & ffi::CommonAttr::FNDRINFO.bits() != 0 {
+            entry.finder_info = Some(self.read_array::<32>(offset)?);
+            offset += 32;
         }
-
-        if returned.commonattr & ffi::CommonAttr::ACCESSMASK.bits() != 0 {
-            permissions = Some(self.read_u32(offset)?);
-            offset += 4;
+        cmn_u32!(OWNERID, owner_id);
+        cmn_u32!(GRPID, group_id);
+        cmn_u32!(ACCESSMASK, permissions);
+        cmn_u32!(FLAGS, flags);
+        cmn_u32!(GEN_COUNT, generation_count);
+        cmn_u32!(DOCUMENT_ID, document_id);
+        cmn_u32!(USERACCESS, user_access);
+        // EXTENDED_SECURITY (variable-length ACL) is never requested, so its
+        // bit is never set here; nothing to consume.
+        if cmn & ffi::CommonAttr::UUID.bits() != 0 {
+            entry.uuid = Some(self.read_array::<16>(offset)?);
+            offset += 16;
         }
-
-        if returned.commonattr & ffi::CommonAttr::FILEID.bits() != 0 {
-            inode = Some(self.read_u64(offset)?);
-            offset += 8;
+        if cmn & ffi::CommonAttr::GRPUUID.bits() != 0 {
+            entry.group_uuid = Some(self.read_array::<16>(offset)?);
+            offset += 16;
         }
-
-        // File attributes
-        if returned.fileattr & ffi::FileAttr::TOTALSIZE.bits() != 0 {
-            size = Some(self.read_u64(offset)?);
-            offset += 8;
+        cmn_u64!(FILEID, inode);
+        cmn_u64!(PARENTID, parent_id);
+        if cmn & ffi::CommonAttr::FULLPATH.bits() != 0 {
+            let (path, next) = self.parse_attrreference_string(entry_start, offset)?;
+            entry.full_path = Some(path);
+            offset = next;
         }
+        cmn_time!(ADDEDTIME, added_time);
+        cmn_u32!(DATA_PROTECT_FLAGS, data_protect_flags);
 
-        if returned.fileattr & ffi::FileAttr::ALLOCSIZE.bits() != 0 {
-            alloc_size = Some(self.read_u64(offset)?);
-            offset += 8;
+        // ------------------------------------------------------------------
+        // Directory attributes (only present for directory entries).
+        // ------------------------------------------------------------------
+        macro_rules! dir_u32 {
+            ($bit:ident, $field:ident) => {
+                if dir & ffi::DirAttr::$bit.bits() != 0 {
+                    entry.$field = Some(self.read_u32(offset)?);
+                    offset += 4;
+                }
+            };
         }
-
-        // Directory attributes
-        if returned.dirattr & ffi::DirAttr::ENTRYCOUNT.bits() != 0 {
-            entry_count = Some(self.read_u32(offset)?);
-            // offset += 4; // Not needed, we're done
+        macro_rules! dir_u64 {
+            ($bit:ident, $field:ident) => {
+                if dir & ffi::DirAttr::$bit.bits() != 0 {
+                    entry.$field = Some(self.read_u64(offset)?);
+                    offset += 8;
+                }
+            };
         }
+        dir_u32!(LINKCOUNT, dir_link_count);
+        dir_u32!(ENTRYCOUNT, entry_count);
+        dir_u32!(MOUNTSTATUS, mount_status);
+        dir_u64!(ALLOCSIZE, dir_alloc_size);
+        dir_u32!(IOBLOCKSIZE, dir_io_block_size);
+        dir_u64!(DATALENGTH, dir_data_length);
 
-        Ok(DirEntry {
-            name,
-            object_type,
-            size,
-            alloc_size,
-            modified_time,
-            permissions,
-            inode,
-            entry_count,
-        })
+        // ------------------------------------------------------------------
+        // File attributes (only present for non-directory entries).
+        // ------------------------------------------------------------------
+        macro_rules! file_u32 {
+            ($bit:ident, $field:ident) => {
+                if file & ffi::FileAttr::$bit.bits() != 0 {
+                    entry.$field = Some(self.read_u32(offset)?);
+                    offset += 4;
+                }
+            };
+        }
+        macro_rules! file_u64 {
+            ($bit:ident, $field:ident) => {
+                if file & ffi::FileAttr::$bit.bits() != 0 {
+                    entry.$field = Some(self.read_u64(offset)?);
+                    offset += 8;
+                }
+            };
+        }
+        file_u32!(LINKCOUNT, file_link_count);
+        file_u64!(TOTALSIZE, size);
+        file_u64!(ALLOCSIZE, alloc_size);
+        file_u32!(IOBLOCKSIZE, file_io_block_size);
+        file_u32!(CLUMPSIZE, clump_size);
+        file_u32!(DEVTYPE, dev_type);
+        // FILETYPE, FORKCOUNT and FORKLIST are deliberately never requested
+        // (see RequestedAttributes); they are unsupported by getattrlistbulk.
+        file_u64!(DATALENGTH, data_length);
+        file_u64!(DATAALLOCSIZE, data_alloc_size);
+        // DATAEXTENTS is never requested.
+        file_u64!(RSRCLENGTH, rsrc_length);
+        file_u64!(RSRCALLOCSIZE, rsrc_alloc_size);
+        // RSRCEXTENTS is never requested.
+
+        Ok(entry)
     }
 
     fn read_u32(&self, offset: usize) -> Result<u32, ParseError> {
@@ -193,6 +284,15 @@ impl<'a> BufferParser<'a> {
             .try_into()
             .map_err(|_| ParseError::UnexpectedEnd)?;
         Ok(i64::from_ne_bytes(bytes))
+    }
+
+    fn read_array<const N: usize>(&self, offset: usize) -> Result<[u8; N], ParseError> {
+        if offset + N > self.buffer.len() {
+            return Err(ParseError::UnexpectedEnd);
+        }
+        self.buffer[offset..offset + N]
+            .try_into()
+            .map_err(|_| ParseError::UnexpectedEnd)
     }
 
     fn read_attribute_set(&self, offset: usize) -> Result<ffi::attribute_set, ParseError> {

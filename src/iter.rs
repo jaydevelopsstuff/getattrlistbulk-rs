@@ -80,6 +80,9 @@ impl DirEntries {
         if !self.follow_symlinks {
             options |= ffi::FsOptions::NOFOLLOW;
         }
+        if self.requested.needs_cmn_extended() {
+            options |= ffi::FsOptions::ATTR_CMN_EXTENDED;
+        }
 
         let result = unsafe {
             ffi::getattrlistbulk(
@@ -176,12 +179,20 @@ impl Iterator for DirEntries {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            // Try to get next entry from current buffer
-            if let Some(result) = self.next_from_buffer() {
-                return Some(result);
+            // Try to get next entry from current buffer.
+            match self.next_from_buffer() {
+                Some(Ok(entry)) => return Some(Ok(entry)),
+                Some(Err(e)) => {
+                    // A parse error means we can no longer trust our position in
+                    // the buffer. Fuse the iterator so we don't re-read the same
+                    // bytes forever (a caller that ignores errors keeps polling).
+                    self.exhausted = true;
+                    return Some(Err(e));
+                }
+                None => {}
             }
 
-            // Buffer exhausted, try to refill
+            // Buffer exhausted, try to refill.
             if self.exhausted {
                 return None;
             }
@@ -189,7 +200,13 @@ impl Iterator for DirEntries {
             match self.refill_buffer() {
                 Ok(true) => continue,
                 Ok(false) => return None,
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    // Persistent syscall errors (e.g. EINVAL) must not be retried
+                    // indefinitely; fuse after surfacing the error once. Transient
+                    // EINTR is already retried inside refill_buffer.
+                    self.exhausted = true;
+                    return Some(Err(e));
+                }
             }
         }
     }
