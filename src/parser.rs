@@ -246,8 +246,22 @@ impl<'a> BufferParser<'a> {
         let tv_sec = self.read_i64(offset)?;
         let tv_nsec = self.read_i64(offset + 8)?;
 
-        let duration = Duration::new(tv_sec as u64, tv_nsec as u32);
-        let time = UNIX_EPOCH + duration;
+        // A well-formed tv_nsec is in [0, 1_000_000_000). Clamp defensively so a
+        // bogus value can't make `Duration::new` panic on nanosecond carry.
+        let nsec = tv_nsec.clamp(0, 999_999_999) as u32;
+
+        // tv_sec may be negative for timestamps before the Unix epoch. Build the
+        // time with checked arithmetic in both directions and surface overflow as
+        // an error rather than panicking (this is a fully-safe public API).
+        let time = if tv_sec >= 0 {
+            UNIX_EPOCH.checked_add(Duration::new(tv_sec as u64, nsec))
+        } else {
+            let secs = (tv_sec as i128).unsigned_abs() as u64;
+            UNIX_EPOCH
+                .checked_sub(Duration::new(secs, 0))
+                .and_then(|t| t.checked_add(Duration::new(0, nsec)))
+        }
+        .ok_or(ParseError::InvalidTimestamp)?;
 
         Ok((time, offset + 16))
     }
@@ -270,5 +284,54 @@ mod tests {
         let buffer = [0x01, 0x02];
         let parser = BufferParser::new(&buffer, buffer.len(), RequestedAttributes::default());
         assert!(parser.read_u32(0).is_err());
+    }
+
+    fn timespec_buffer(tv_sec: i64, tv_nsec: i64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16);
+        buf.extend_from_slice(&tv_sec.to_ne_bytes());
+        buf.extend_from_slice(&tv_nsec.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_parse_timespec_epoch() {
+        let buffer = timespec_buffer(0, 0);
+        let parser = BufferParser::new(&buffer, buffer.len(), RequestedAttributes::default());
+        let (time, next) = parser.parse_timespec(0).unwrap();
+        assert_eq!(time, UNIX_EPOCH);
+        assert_eq!(next, 16);
+    }
+
+    #[test]
+    fn test_parse_timespec_positive() {
+        let buffer = timespec_buffer(1_600_000_000, 250_000_000);
+        let parser = BufferParser::new(&buffer, buffer.len(), RequestedAttributes::default());
+        let (time, _) = parser.parse_timespec(0).unwrap();
+        let d = time.duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(d.as_secs(), 1_600_000_000);
+        assert_eq!(d.subsec_nanos(), 250_000_000);
+    }
+
+    #[test]
+    fn test_parse_timespec_pre_epoch_does_not_panic() {
+        // -1s + 500ms == 0.5s before the epoch. Previously this sign-cast to a
+        // huge u64 and panicked on overflow.
+        let buffer = timespec_buffer(-1, 500_000_000);
+        let parser = BufferParser::new(&buffer, buffer.len(), RequestedAttributes::default());
+        let (time, _) = parser.parse_timespec(0).unwrap();
+        let d = UNIX_EPOCH.duration_since(time).unwrap();
+        assert_eq!(d, Duration::new(0, 500_000_000));
+    }
+
+    #[test]
+    fn test_parse_timespec_extreme_values_do_not_panic() {
+        // Extreme second counts must never panic; out-of-range values surface as
+        // an error, in-range ones as Ok. Either is acceptable — the point is that
+        // the old sign-cast overflow panic is gone.
+        for tv_sec in [i64::MIN, i64::MAX] {
+            let buffer = timespec_buffer(tv_sec, 999_999_999);
+            let parser = BufferParser::new(&buffer, buffer.len(), RequestedAttributes::default());
+            let _ = parser.parse_timespec(0); // must return, not panic
+        }
     }
 }

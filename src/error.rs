@@ -53,6 +53,8 @@ pub(crate) enum ParseError {
     UnexpectedEnd,
     /// Entry length is zero or invalid.
     InvalidEntryLength,
+    /// Timestamp is out of the representable range.
+    InvalidTimestamp,
 }
 
 impl fmt::Display for ParseError {
@@ -62,6 +64,7 @@ impl fmt::Display for ParseError {
             ParseError::InvalidOffset => write!(f, "invalid offset in attribute reference"),
             ParseError::UnexpectedEnd => write!(f, "unexpected end of buffer"),
             ParseError::InvalidEntryLength => write!(f, "invalid entry length"),
+            ParseError::InvalidTimestamp => write!(f, "timestamp out of range"),
         }
     }
 }
